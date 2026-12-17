@@ -1,0 +1,976 @@
+/*
+  Running Text ESP32 + DMD32 P10 (3 panel, 96 x 16) + Jam RTC + AP WiFi
+  ------------------------------------------------------------------------
+  Kiri 40 LED    : jam analog di tengah selama 5 detik, bergantian
+    tanggal dd/mm/yyyy tinggi 5 LED di tingkat 1 dan jam HH:MM
+    tinggi 8 LED di tingkat 2 selama 5 detik.
+  Jarak 3 LED    : kolom kosong, garis vertikal menyala penuh di
+    tengahnya (x=41), kolom kosong.
+  Kanan 53 LED   : running text 2 tingkat seperti sebelumnya
+    Tingkat 1 : tinggi 5 LED (baris y=1..5)
+    Tingkat 2 : tinggi 8 LED (baris y=7..14)
+
+  Wiring tambahan modul RTC (DS3231 disarankan, DS1307 juga bisa):
+    RTC VCC -> pin 3V3 ESP32   (jangan 5V, supaya sinyal I2C aman)
+    RTC GND -> GND ESP32
+    RTC SDA -> D32 ESP32
+    RTC SCL -> D33 ESP32
+  Pin D21/D22 tidak dipakai untuk I2C karena sudah dipakai panel
+  (B dan OE). Tidak perlu library RTC tambahan.
+  Di halaman web ada kolom jam dan tanggal (Opsional) yang terisi
+  otomatis dari HP/perangkat yang terhubung. Centang "kirim ke RTC"
+  lalu tekan Simpan bila jam RTC ingin diubah; tanpa centang, jam
+  RTC tidak disentuh karena RTC punya baterai sendiri.
+  Latitude/longitude disimpan permanen di EEPROM AT24C32 (4 KB)
+  pada modul RTC yang sama, alamat I2C 0x57.
+
+  Font regular tipis garis 1 LED (bukan Arial Black yang tebal),
+  lengkap huruf besar dan huruf kecil. Huruf yang tampil mengikuti
+  persis yang diketik pengguna di halaman web.
+
+  Cara pakai:
+  1. Upload sketch ini ke ESP32 (wiring sama persis dengan kode
+     esp32sederhana.ino yang sudah berhasil).
+  2. Dari HP, sambung ke WiFi:
+       SSID     : RunningText-Banyuabang
+       Password : banyuabang123
+  3. Buka browser ke http://192.168.4.1
+  4. Isi teks tingkat 1, teks tingkat 2, atur kecepatan,
+     tekan "Simpan & Tampilkan".
+  5. Teks yang lebih lebar dari 53 LED berjalan (scroll) ke kiri.
+     Teks yang muat tampil diam di tengah. Satu tingkat boleh
+     dikosongkan.
+  6. Teks dan kecepatan terakhir tersimpan di memori ESP32.
+
+  Catatan:
+  - Ganti AP_SSID dan AP_PASSWORD di bawah sesuai kebutuhan.
+    Password WiFi minimal 8 karakter. Siapa pun yang tahu
+    password WiFi bisa mengubah teks.
+  - Karakter yang didukung: A-Z, a-z, 0-9, dan tanda baca umum
+    . , ! ? - : ; / ( ) ' " & + % * # = < > _
+    Karakter lain (emoji, huruf beraksen) diganti spasi.
+  - Sketch ini memakai API timer gaya lama yang sama dengan kode
+    berhasil (alarm 100), jadi gunakan versi core ESP32 dan
+    library DMD32 yang sama dengan komputer yang sudah terbukti
+    berhasil. Jangan update core dulu sebelum diuji.
+  - Level kecepatan 5 = langkah tiap 50 ms, sama dengan kode berhasil.
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <math.h>
+#include <DMD32.h>
+
+// ====== Pengaturan yang boleh diubah ======
+const char* AP_SSID     = "RunningText-Banyuabang";
+const char* AP_PASSWORD = "banyuabang123";  // minimal 8 karakter
+const char* TEKS1_AWAL  = "Selamat datang di";
+const char* TEKS2_AWAL  = "Banyuabang";
+// ==========================================
+
+#define DISPLAYS_ACROSS 3
+#define DISPLAYS_DOWN 1
+#define LEBAR_PANEL (32 * DISPLAYS_ACROSS)  // 96
+#define LEBAR_JAM 40                        // area jam di kiri
+#define X_GARIS 41                          // garis vertikal pemisah
+#define X_TEKS 43                           // teks mulai x=43
+#define LEBAR_TEKS (LEBAR_PANEL - X_TEKS)   // 53
+#define PIN_RTC_SDA 32
+#define PIN_RTC_SCL 33
+#define ALAMAT_RTC 0x68
+#define ALAMAT_EEPROM 0x57  // AT24C32 di modul HW-084
+
+DMD dmd(DISPLAYS_ACROSS, DISPLAYS_DOWN);
+hw_timer_t* timer = NULL;
+
+WebServer server(80);
+DNSServer dnsServer;
+Preferences prefs;
+
+const int MAX_TEKS = 100;
+int levelKecepatan = 5;  // 1..10
+
+// Delay per langkah geser (ms) untuk level 1..10.
+const int delayPerLevel[10] = {120, 100, 85, 70, 50, 40, 32, 25, 18, 12};
+
+// ====== Font khusus 5 dan 8 LED ======
+// Setiap glyph: karakter + 8 baris pola LED ("1" = menyala).
+// Font 5 LED memakai 5 baris pertama, sisanya kosong.
+struct Glyph {
+  char karakter;
+  const char* baris[8];
+};
+
+const Glyph FONT5[] = {
+  {'A', {"0110", "1001", "1111", "1001", "1001", "", "", ""}},
+  {'B', {"1110", "1001", "1110", "1001", "1110", "", "", ""}},
+  {'C', {"0111", "1000", "1000", "1000", "0111", "", "", ""}},
+  {'D', {"1110", "1001", "1001", "1001", "1110", "", "", ""}},
+  {'E', {"1111", "1000", "1110", "1000", "1111", "", "", ""}},
+  {'F', {"1111", "1000", "1110", "1000", "1000", "", "", ""}},
+  {'G', {"0111", "1000", "1011", "1001", "0111", "", "", ""}},
+  {'H', {"1001", "1001", "1111", "1001", "1001", "", "", ""}},
+  {'I', {"1", "1", "1", "1", "1", "", "", ""}},
+  {'J', {"0011", "0001", "0001", "1001", "0110", "", "", ""}},
+  {'K', {"1001", "1010", "1100", "1010", "1001", "", "", ""}},
+  {'L', {"1000", "1000", "1000", "1000", "1111", "", "", ""}},
+  {'M', {"10001", "11011", "10101", "10001", "10001", "", "", ""}},
+  {'N', {"1001", "1101", "1011", "1001", "1001", "", "", ""}},
+  {'O', {"0110", "1001", "1001", "1001", "0110", "", "", ""}},
+  {'P', {"1110", "1001", "1110", "1000", "1000", "", "", ""}},
+  {'Q', {"0110", "1001", "1001", "1010", "0101", "", "", ""}},
+  {'R', {"1110", "1001", "1110", "1010", "1001", "", "", ""}},
+  {'S', {"0111", "1000", "0110", "0001", "1110", "", "", ""}},
+  {'T', {"11111", "00100", "00100", "00100", "00100", "", "", ""}},
+  {'U', {"1001", "1001", "1001", "1001", "0110", "", "", ""}},
+  {'V', {"10001", "10001", "10001", "01010", "00100", "", "", ""}},
+  {'W', {"10001", "10001", "10101", "11011", "10001", "", "", ""}},
+  {'X', {"1001", "0110", "0110", "0110", "1001", "", "", ""}},
+  {'Y', {"10001", "10001", "01010", "00100", "00100", "", "", ""}},
+  {'Z', {"1111", "0001", "0110", "1000", "1111", "", "", ""}},
+  {'a', {"0000", "0111", "1001", "1001", "0111", "", "", ""}},
+  {'b', {"1000", "1000", "1110", "1001", "1110", "", "", ""}},
+  {'c', {"0000", "0111", "1000", "1000", "0111", "", "", ""}},
+  {'d', {"0001", "0001", "0111", "1001", "0111", "", "", ""}},
+  {'e', {"0000", "0110", "1111", "1000", "0111", "", "", ""}},
+  {'f', {"011", "010", "111", "010", "010", "", "", ""}},
+  {'g', {"0000", "0111", "1001", "0111", "0110", "", "", ""}},
+  {'h', {"1000", "1000", "1110", "1001", "1001", "", "", ""}},
+  {'i', {"010", "000", "010", "010", "010", "", "", ""}},
+  {'j', {"001", "000", "001", "001", "110", "", "", ""}},
+  {'k', {"1000", "1000", "1010", "1100", "1010", "", "", ""}},
+  {'l', {"010", "010", "010", "010", "011", "", "", ""}},
+  {'m', {"00000", "11010", "10101", "10101", "10101", "", "", ""}},
+  {'n', {"0000", "1110", "1001", "1001", "1001", "", "", ""}},
+  {'o', {"0000", "0110", "1001", "1001", "0110", "", "", ""}},
+  {'p', {"0000", "1110", "1001", "1110", "1000", "", "", ""}},
+  {'q', {"0000", "0111", "1001", "0111", "0001", "", "", ""}},
+  {'r', {"0000", "1110", "1000", "1000", "1000", "", "", ""}},
+  {'s', {"0000", "0111", "0110", "0001", "1110", "", "", ""}},
+  {'t', {"010", "010", "111", "010", "011", "", "", ""}},
+  {'u', {"0000", "1001", "1001", "1001", "0111", "", "", ""}},
+  {'v', {"0000", "1001", "1001", "1001", "0110", "", "", ""}},
+  {'w', {"00000", "10001", "10101", "11011", "01010", "", "", ""}},
+  {'x', {"0000", "1001", "0110", "0110", "1001", "", "", ""}},
+  {'y', {"0000", "1001", "1001", "0111", "0110", "", "", ""}},
+  {'z', {"0000", "1111", "0010", "0100", "1111", "", "", ""}},
+  {'0', {"0110", "1001", "1011", "1101", "0110", "", "", ""}},
+  {'1', {"010", "110", "010", "010", "111", "", "", ""}},
+  {'2', {"0110", "1001", "0010", "0100", "1111", "", "", ""}},
+  {'3', {"1110", "0001", "0110", "0001", "1110", "", "", ""}},
+  {'4', {"0010", "0110", "1010", "1111", "0010", "", "", ""}},
+  {'5', {"1111", "1000", "1110", "0001", "1110", "", "", ""}},
+  {'6', {"0110", "1000", "1110", "1001", "0110", "", "", ""}},
+  {'7', {"1111", "0001", "0010", "0100", "0100", "", "", ""}},
+  {'8', {"0110", "1001", "0110", "1001", "0110", "", "", ""}},
+  {'9', {"0110", "1001", "0111", "0001", "0110", "", "", ""}},
+  {' ', {"000", "000", "000", "000", "000", "", "", ""}},
+  {'.', {"0", "0", "0", "0", "1", "", "", ""}},
+  {',', {"00", "00", "00", "01", "10", "", "", ""}},
+  {'!', {"1", "1", "1", "0", "1", "", "", ""}},
+  {'?', {"0110", "1001", "0010", "0000", "0010", "", "", ""}},
+  {'-', {"000", "000", "111", "000", "000", "", "", ""}},
+  {':', {"0", "1", "0", "1", "0", "", "", ""}},
+  {';', {"00", "01", "00", "01", "10", "", "", ""}},
+  {'/', {"0001", "0001", "0010", "0100", "1000", "", "", ""}},
+  {'(', {"001", "010", "010", "010", "001", "", "", ""}},
+  {')', {"100", "010", "010", "010", "100", "", "", ""}},
+  {'\'', {"1", "1", "0", "0", "0", "", "", ""}},
+  {'"', {"101", "101", "000", "000", "000", "", "", ""}},
+  {'&', {"0110", "1001", "0110", "1010", "0101", "", "", ""}},
+  {'+', {"000", "010", "111", "010", "000", "", "", ""}},
+  {'%', {"11001", "11010", "00100", "01011", "10011", "", "", ""}},
+  {'*', {"101", "010", "101", "000", "000", "", "", ""}},
+  {'#', {"01010", "11111", "01010", "11111", "01010", "", "", ""}},
+  {'=', {"000", "111", "000", "111", "000", "", "", ""}},
+  {'<', {"001", "010", "100", "010", "001", "", "", ""}},
+  {'>', {"100", "010", "001", "010", "100", "", "", ""}},
+  {'_', {"000", "000", "000", "000", "111", "", "", ""}},
+};
+const int JUMLAH_FONT5 = sizeof(FONT5) / sizeof(FONT5[0]);
+
+const Glyph FONT8[] = {
+  {'A', {"01110", "10001", "10001", "11111", "10001", "10001", "10001", "10001"}},
+  {'B', {"11110", "10001", "10001", "11110", "10001", "10001", "10001", "11110"}},
+  {'C', {"01110", "10001", "10000", "10000", "10000", "10000", "10001", "01110"}},
+  {'D', {"11100", "10010", "10001", "10001", "10001", "10001", "10010", "11100"}},
+  {'E', {"11111", "10000", "10000", "11110", "10000", "10000", "10000", "11111"}},
+  {'F', {"11111", "10000", "10000", "11110", "10000", "10000", "10000", "10000"}},
+  {'G', {"01110", "10001", "10000", "10111", "10001", "10001", "10001", "01111"}},
+  {'H', {"10001", "10001", "10001", "11111", "10001", "10001", "10001", "10001"}},
+  {'I', {"111", "010", "010", "010", "010", "010", "010", "111"}},
+  {'J', {"00111", "00010", "00010", "00010", "00010", "00010", "10010", "01100"}},
+  {'K', {"10001", "10010", "10100", "11000", "10100", "10010", "10001", "10001"}},
+  {'L', {"10000", "10000", "10000", "10000", "10000", "10000", "10000", "11111"}},
+  {'M', {"1000001", "1100011", "1010101", "1001001", "1000001", "1000001", "1000001", "1000001"}},
+  {'N', {"10001", "11001", "10101", "10011", "10001", "10001", "10001", "10001"}},
+  {'O', {"01110", "10001", "10001", "10001", "10001", "10001", "10001", "01110"}},
+  {'P', {"11110", "10001", "10001", "11110", "10000", "10000", "10000", "10000"}},
+  {'Q', {"01110", "10001", "10001", "10001", "10101", "10010", "01101", "00001"}},
+  {'R', {"11110", "10001", "10001", "11110", "10100", "10010", "10001", "10001"}},
+  {'S', {"01111", "10000", "10000", "01110", "00001", "00001", "00001", "11110"}},
+  {'T', {"11111", "00100", "00100", "00100", "00100", "00100", "00100", "00100"}},
+  {'U', {"10001", "10001", "10001", "10001", "10001", "10001", "10001", "01110"}},
+  {'V', {"10001", "10001", "10001", "10001", "10001", "10001", "01010", "00100"}},
+  {'W', {"1000001", "1000001", "1000001", "1001001", "1010101", "1100011", "1000001", "1000001"}},
+  {'X', {"10001", "10001", "01010", "00100", "00100", "01010", "10001", "10001"}},
+  {'Y', {"10001", "10001", "01010", "00100", "00100", "00100", "00100", "00100"}},
+  {'Z', {"11111", "00001", "00010", "00100", "01000", "10000", "10000", "11111"}},
+  {'a', {"00000", "00000", "01110", "10001", "10001", "10001", "01111", "00000"}},
+  {'b', {"10000", "10000", "11110", "10001", "10001", "10001", "11110", "00000"}},
+  {'c', {"00000", "00000", "01110", "10001", "10000", "10000", "01110", "00000"}},
+  {'d', {"00001", "00001", "01111", "10001", "10001", "10001", "01111", "00000"}},
+  {'e', {"00000", "00000", "01110", "10001", "11111", "10000", "01110", "00000"}},
+  {'f', {"0011", "0100", "0100", "1110", "0100", "0100", "0100", "0100"}},
+  {'g', {"00000", "00000", "01111", "10001", "10001", "01111", "00001", "01110"}},
+  {'h', {"10000", "10000", "11110", "10001", "10001", "10001", "10001", "00000"}},
+  {'i', {"010", "000", "010", "010", "010", "010", "010", "000"}},
+  {'j', {"001", "000", "001", "001", "001", "001", "001", "110"}},
+  {'k', {"10000", "10000", "10010", "10100", "11000", "10100", "10010", "00000"}},
+  {'l', {"010", "010", "010", "010", "010", "010", "010", "011"}},
+  {'m', {"0000000", "0000000", "1101011", "1010101", "1010101", "1010101", "1010101", "0000000"}},
+  {'n', {"00000", "00000", "11110", "10001", "10001", "10001", "10001", "00000"}},
+  {'o', {"00000", "00000", "01110", "10001", "10001", "10001", "01110", "00000"}},
+  {'p', {"00000", "00000", "11110", "10001", "10001", "11110", "10000", "10000"}},
+  {'q', {"00000", "00000", "01111", "10001", "10001", "01111", "00001", "00001"}},
+  {'r', {"00000", "00000", "10110", "11001", "10000", "10000", "10000", "00000"}},
+  {'s', {"00000", "00000", "01111", "10000", "01110", "00001", "11110", "00000"}},
+  {'t', {"00100", "00100", "01110", "00100", "00100", "00100", "00110", "00000"}},
+  {'u', {"00000", "00000", "10001", "10001", "10001", "10001", "01111", "00000"}},
+  {'v', {"00000", "00000", "10001", "10001", "10001", "10001", "01010", "00000"}},
+  {'w', {"0000000", "0000000", "1000001", "1000001", "1010101", "1101011", "0100010", "0000000"}},
+  {'x', {"00000", "00000", "10001", "01010", "00100", "01010", "10001", "00000"}},
+  {'y', {"00000", "00000", "10001", "10001", "01010", "00100", "00100", "01100"}},
+  {'z', {"00000", "00000", "11111", "00010", "00100", "01000", "11111", "00000"}},
+  {'0', {"01110", "10001", "10011", "10101", "11001", "10001", "10001", "01110"}},
+  {'1', {"00100", "01100", "00100", "00100", "00100", "00100", "00100", "01110"}},
+  {'2', {"01110", "10001", "00001", "00010", "00100", "01000", "10000", "11111"}},
+  {'3', {"11110", "00001", "00001", "01110", "00001", "00001", "00001", "11110"}},
+  {'4', {"00010", "00110", "01010", "10010", "11111", "00010", "00010", "00010"}},
+  {'5', {"11111", "10000", "10000", "11110", "00001", "00001", "00001", "11110"}},
+  {'6', {"01110", "10000", "10000", "11110", "10001", "10001", "10001", "01110"}},
+  {'7', {"11111", "00001", "00010", "00100", "00100", "00100", "00100", "00100"}},
+  {'8', {"01110", "10001", "10001", "01110", "10001", "10001", "10001", "01110"}},
+  {'9', {"01110", "10001", "10001", "10001", "01111", "00001", "00001", "01110"}},
+  {' ', {"000", "000", "000", "000", "000", "000", "000", "000"}},
+  {'.', {"0", "0", "0", "0", "0", "0", "0", "1"}},
+  {',', {"00", "00", "00", "00", "00", "00", "01", "10"}},
+  {'!', {"1", "1", "1", "1", "1", "1", "0", "1"}},
+  {'?', {"01110", "10001", "00001", "00010", "00100", "00100", "00000", "00100"}},
+  {'-', {"000", "000", "000", "111", "000", "000", "000", "000"}},
+  {':', {"0", "0", "1", "0", "0", "1", "0", "0"}},
+  {';', {"00", "00", "01", "00", "00", "01", "01", "10"}},
+  {'/', {"00001", "00001", "00010", "00100", "01000", "10000", "10000", "00000"}},
+  {'(', {"001", "010", "010", "010", "010", "010", "010", "001"}},
+  {')', {"100", "010", "010", "010", "010", "010", "010", "100"}},
+  {'\'', {"1", "1", "0", "0", "0", "0", "0", "0"}},
+  {'"', {"101", "101", "000", "000", "000", "000", "000", "000"}},
+  {'&', {"01100", "10010", "10100", "01000", "10101", "10010", "10001", "01110"}},
+  {'+', {"000", "010", "010", "111", "010", "010", "000", "000"}},
+  {'%', {"11001", "11010", "00010", "00100", "01000", "10110", "10011", "00000"}},
+  {'*', {"101", "010", "101", "000", "000", "000", "000", "000"}},
+  {'#', {"01010", "01010", "11111", "01010", "11111", "01010", "01010", "00000"}},
+  {'=', {"000", "000", "111", "000", "111", "000", "000", "000"}},
+  {'<', {"001", "010", "100", "000", "100", "010", "001", "000"}},
+  {'>', {"100", "010", "001", "000", "001", "010", "100", "000"}},
+  {'_', {"000", "000", "000", "000", "000", "000", "000", "111"}},
+};
+const int JUMLAH_FONT8 = sizeof(FONT8) / sizeof(FONT8[0]);
+
+struct Baris {
+  String teks;
+  int lebar = 0;
+  int offsetX = 0;
+  bool jalan = false;
+};
+
+Baris baris1;  // tingkat 1, tinggi 5, y = 1
+Baris baris2;  // tingkat 2, tinggi 8, y = 7
+unsigned long langkahTerakhir = 0;
+
+String bersihkanTeks(const String& masukan);
+String escapeHtml(const String& masukan);
+int delayDariLevel(int level);
+const Glyph* cariGlyph(const Glyph* font, int jumlah, char c);
+int lebarTeks(const String& teks, const Glyph* font, int jumlah);
+void siapkanBaris(Baris& b, const Glyph* font, int jumlah);
+void gambarBaris(const Baris& b, const Glyph* font, int jumlah, int tinggi, int yAwal);
+void gambarFrame();
+void kirimHalaman(const String& pesan);
+void tanganiSimpan();
+void tanganiTidakDitemukan();
+
+void IRAM_ATTR triggerScan() {
+  dmd.scanDisplayBySPI();
+}
+
+int delayDariLevel(int level) {
+  level = constrain(level, 1, 10);
+  return delayPerLevel[level - 1];
+}
+
+// Huruf besar-kecil dipertahankan persis seperti input.
+// Karakter yang tidak ada di font diganti spasi.
+String bersihkanTeks(const String& masukan) {
+  const char* didukung =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz"
+    "0123456789 .,!?-:;/()'\"&+%*#=<>_";
+  String hasil;
+  hasil.reserve(masukan.length());
+
+  for (unsigned int i = 0; i < masukan.length(); i++) {
+    char c = masukan[i];
+    bool boleh = false;
+    for (const char* p = didukung; *p; p++) {
+      if (*p == c) { boleh = true; break; }
+    }
+    if (boleh) {
+      hasil += c;
+    } else if (hasil.length() > 0 && hasil[hasil.length() - 1] != ' ') {
+      hasil += ' ';
+    }
+  }
+
+  hasil.trim();
+  if ((int)hasil.length() > MAX_TEKS) {
+    hasil = hasil.substring(0, MAX_TEKS);
+    hasil.trim();
+  }
+  return hasil;
+}
+
+String escapeHtml(const String& masukan) {
+  String hasil = masukan;
+  hasil.replace("&", "&amp;");
+  hasil.replace("<", "&lt;");
+  hasil.replace(">", "&gt;");
+  hasil.replace("\"", "&quot;");
+  return hasil;
+}
+
+const Glyph* cariGlyph(const Glyph* font, int jumlah, char c) {
+  for (int i = 0; i < jumlah; i++) {
+    if (font[i].karakter == c) return &font[i];
+  }
+  return NULL;
+}
+
+int lebarTeks(const String& teks, const Glyph* font, int jumlah) {
+  int lebar = 0;
+  for (unsigned int i = 0; i < teks.length(); i++) {
+    const Glyph* g = cariGlyph(font, jumlah, teks[i]);
+    if (g) lebar += (int)strlen(g->baris[0]) + 1;  // +1 jarak antar huruf
+  }
+  if (lebar > 0) lebar--;  // huruf terakhir tidak perlu jarak
+  return lebar;
+}
+
+void siapkanBaris(Baris& b, const Glyph* font, int jumlah) {
+  b.lebar = lebarTeks(b.teks, font, jumlah);
+  b.jalan = (b.lebar > LEBAR_TEKS);
+  // Teks panjang masuk dari kanan; teks pendek diam di tengah area teks.
+  b.offsetX = b.jalan ? LEBAR_TEKS : (LEBAR_TEKS - b.lebar) / 2;
+}
+
+void gambarBaris(const Baris& b, const Glyph* font, int jumlah, int tinggi, int yAwal) {
+  int x = b.offsetX;
+  for (unsigned int i = 0; i < b.teks.length(); i++) {
+    const Glyph* g = cariGlyph(font, jumlah, b.teks[i]);
+    if (!g) continue;
+    int w = strlen(g->baris[0]);
+    if (x + w >= 0 && x < LEBAR_TEKS) {
+      for (int gy = 0; gy < tinggi; gy++) {
+        for (int gx = 0; gx < w; gx++) {
+          int px = x + gx;
+          if (g->baris[gy][gx] == '1' && px >= 0 && px < LEBAR_TEKS) {
+            dmd.writePixel(X_TEKS + px, yAwal + gy, GRAPHICS_NORMAL, true);
+          }
+        }
+      }
+    }
+    x += w + 1;
+    if (x >= LEBAR_TEKS) break;  // sisanya di luar area teks
+  }
+}
+
+// ====== Jam RTC (area kiri 40 LED) ======
+int jamRTC = 0, menitRTC = 0, detikRTC = 0;
+int tanggalRTC = 0, bulanRTC = 0, tahunRTC = 0;
+bool rtcAda = false;
+unsigned long bacaRtcTerakhir = 0;
+int detikTampilTerakhir = -1;
+int modeJamTerakhir = -1;
+
+int bcdKeInt(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
+uint8_t intKeBcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+bool bacaRTC() {
+  Wire.beginTransmission(ALAMAT_RTC);
+  Wire.write(0x00);
+  if (Wire.endTransmission() != 0) { rtcAda = false; return false; }
+  if (Wire.requestFrom(ALAMAT_RTC, 7) != 7) { rtcAda = false; return false; }
+  uint8_t d = Wire.read();
+  uint8_t m = Wire.read();
+  uint8_t j = Wire.read();
+  Wire.read();  // hari dalam seminggu, tidak ditampilkan
+  uint8_t tgl = Wire.read();
+  uint8_t bln = Wire.read();
+  uint8_t thn = Wire.read();
+  detikRTC = bcdKeInt(d & 0x7F);
+  menitRTC = bcdKeInt(m & 0x7F);
+  jamRTC = bcdKeInt(j & 0x3F);  // mode 24 jam
+  tanggalRTC = bcdKeInt(tgl & 0x3F);
+  bulanRTC = bcdKeInt(bln & 0x1F);  // bit 7 = abad pada DS3231
+  tahunRTC = 2000 + bcdKeInt(thn);
+  if (tanggalRTC < 1 || tanggalRTC > 31 || bulanRTC < 1 || bulanRTC > 12) {
+    tanggalRTC = 0;
+    bulanRTC = 0;
+    tahunRTC = 0;
+  }
+  rtcAda = (jamRTC < 24 && menitRTC < 60 && detikRTC < 60);
+  return rtcAda;
+}
+
+// Latitude/longitude tersimpan di EEPROM AT24C32 modul RTC.
+// Format di alamat 0: "LL01" + double latitude + double longitude.
+double latitudeTersimpan = 0;
+double longitudeTersimpan = 0;
+bool koordinatAda = false;
+
+bool bacaKoordinatEEPROM() {
+  Wire.beginTransmission(ALAMAT_EEPROM);
+  Wire.write(0);
+  Wire.write(0);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(ALAMAT_EEPROM, 20) != 20) return false;
+  char magic[4];
+  for (int i = 0; i < 4; i++) magic[i] = Wire.read();
+  double lat, lon;
+  uint8_t* pLat = (uint8_t*)&lat;
+  uint8_t* pLon = (uint8_t*)&lon;
+  for (int i = 0; i < 8; i++) pLat[i] = Wire.read();
+  for (int i = 0; i < 8; i++) pLon[i] = Wire.read();
+  if (magic[0] != 'L' || magic[1] != 'L' ||
+      magic[2] != '0' || magic[3] != '1') return false;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return false;
+  latitudeTersimpan = lat;
+  longitudeTersimpan = lon;
+  koordinatAda = true;
+  return true;
+}
+
+bool tulisKoordinatEEPROM(double lat, double lon) {
+  Wire.beginTransmission(ALAMAT_EEPROM);
+  Wire.write(0);
+  Wire.write(0);
+  Wire.write('L'); Wire.write('L'); Wire.write('0'); Wire.write('1');
+  uint8_t* pLat = (uint8_t*)&lat;
+  uint8_t* pLon = (uint8_t*)&lon;
+  for (int i = 0; i < 8; i++) Wire.write(pLat[i]);
+  for (int i = 0; i < 8; i++) Wire.write(pLon[i]);
+  if (Wire.endTransmission() != 0) return false;
+  delay(10);  // tunggu siklus tulis EEPROM selesai
+  double latLama = latitudeTersimpan;
+  double lonLama = longitudeTersimpan;
+  bool adaLama = koordinatAda;
+  if (!bacaKoordinatEEPROM()) return false;
+  bool cocok = fabs(latitudeTersimpan - lat) < 0.0000001 &&
+               fabs(longitudeTersimpan - lon) < 0.0000001;
+  if (!cocok) {
+    latitudeTersimpan = latLama;
+    longitudeTersimpan = lonLama;
+    koordinatAda = adaLama;
+  }
+  return cocok;
+}
+
+void titikJam(int x, int y) {
+  if (x >= 0 && x < LEBAR_JAM && y >= 0 && y < 16) {
+    dmd.writePixel(x, y, GRAPHICS_NORMAL, true);
+  }
+}
+
+void garisJam(float x0, float y0, float x1, float y1) {
+  int langkah = 16;
+  for (int i = 0; i <= langkah; i++) {
+    float t = (float)i / langkah;
+    titikJam((int)roundf(x0 + (x1 - x0) * t),
+             (int)roundf(y0 + (y1 - y0) * t));
+  }
+}
+
+void jarumJam(float sudutDerajat, float panjang) {
+  float rad = (sudutDerajat - 90.0f) * 3.14159265f / 180.0f;
+  garisJam(19.5f, 7.5f, 19.5f + panjang * cosf(rad),
+           7.5f + panjang * sinf(rad));
+}
+
+void gambarJamAnalog() {
+  // Tanda jam 12 titik di keliling.
+  for (int i = 0; i < 12; i++) {
+    float rad = (i * 30.0f - 90.0f) * 3.14159265f / 180.0f;
+    titikJam((int)roundf(19.5f + 7.0f * cosf(rad)),
+             (int)roundf(7.5f + 7.0f * sinf(rad)));
+  }
+  jarumJam(((jamRTC % 12) + menitRTC / 60.0f) * 30.0f, 4.0f);   // jam
+  jarumJam((menitRTC + detikRTC / 60.0f) * 6.0f, 6.0f);          // menit
+  jarumJam(detikRTC * 6.0f, 7.0f);                               // detik
+  titikJam(19, 7);
+  titikJam(20, 7);
+  titikJam(19, 8);
+  titikJam(20, 8);
+}
+
+void gambarAngkaJam(char c, int xAwal, int yAwal) {
+  const Glyph* g = cariGlyph(FONT8, JUMLAH_FONT8, c);
+  if (!g) return;
+  int w = strlen(g->baris[0]);
+  for (int gy = 0; gy < 8; gy++) {
+    for (int gx = 0; gx < w; gx++) {
+      if (g->baris[gy][gx] == '1') titikJam(xAwal + gx, yAwal + gy);
+    }
+  }
+}
+
+// Angka sempit 3x5 untuk tanggal dd/mm/yyyy (10 karakter x 4 - 1 = 39
+// LED, muat di area jam 40). Indeks 0-9 angka, 10 = garis miring.
+const char* ANGKA_TANGGAL[11][5] = {
+  {"010", "101", "101", "101", "010"},  // 0
+  {"010", "110", "010", "010", "111"},  // 1
+  {"110", "001", "010", "100", "111"},  // 2
+  {"110", "001", "010", "001", "110"},  // 3
+  {"101", "101", "111", "001", "001"},  // 4
+  {"111", "100", "110", "001", "110"},  // 5
+  {"011", "100", "110", "101", "010"},  // 6
+  {"111", "001", "010", "010", "010"},  // 7
+  {"010", "101", "010", "101", "010"},  // 8
+  {"010", "101", "011", "001", "110"},  // 9
+  {"001", "001", "010", "100", "100"}   // /
+};
+
+void gambarKarakterTanggal(int indeks, int xAwal, int yAwal) {
+  if (indeks < 0 || indeks > 10) return;
+  for (int gy = 0; gy < 5; gy++) {
+    for (int gx = 0; gx < 3; gx++) {
+      if (ANGKA_TANGGAL[indeks][gy][gx] == '1') {
+        titikJam(xAwal + gx, yAwal + gy);
+      }
+    }
+  }
+}
+
+void gambarTanggalJamDigital() {
+  // Tingkat 1 (y=1..5): tanggal dd/mm/yyyy, lebar 39, mulai x=0.
+  int isi[10] = {tanggalRTC / 10, tanggalRTC % 10, 10,
+                 bulanRTC / 10, bulanRTC % 10, 10,
+                 (tahunRTC / 1000) % 10, (tahunRTC / 100) % 10,
+                 (tahunRTC / 10) % 10, tahunRTC % 10};
+  for (int i = 0; i < 10; i++) {
+    gambarKarakterTanggal(isi[i], i * 4, 1);
+  }
+  // Tingkat 2 (y=7..14): jam HH:MM font 8 LED, lebar 25, di tengah
+  // area 40 sehingga mulai x=7. Titik dua berkedip tiap detik.
+  gambarAngkaJam('0' + jamRTC / 10, 7, 7);
+  gambarAngkaJam('0' + jamRTC % 10, 13, 7);
+  if (detikRTC % 2 == 0) {
+    gambarAngkaJam(':', 19, 7);
+  }
+  gambarAngkaJam('0' + menitRTC / 10, 21, 7);
+  gambarAngkaJam('0' + menitRTC % 10, 27, 7);
+}
+
+int modeJamSekarang() {
+  return (int)((millis() / 5000) % 2);  // 0 analog, 1 tanggal+jam
+}
+
+void gambarJam() {
+  if (!rtcAda) {
+    // RTC belum terbaca: tanda tanya di tengah area jam.
+    gambarAngkaJam('?', 17, 4);
+    return;
+  }
+  if (modeJamSekarang() == 0) gambarJamAnalog();
+  else gambarTanggalJamDigital();
+}
+
+void gambarFrame() {
+  dmd.clearScreen(true);
+  gambarBaris(baris1, FONT5, JUMLAH_FONT5, 5, 1);
+  gambarBaris(baris2, FONT8, JUMLAH_FONT8, 8, 7);
+  gambarJam();
+  // Garis vertikal pemisah di tengah jarak 3 LED (x=40 kosong,
+  // x=41 garis, x=42 kosong), menyala penuh atas ke bawah.
+  for (int y = 0; y < 16; y++) {
+    dmd.writePixel(X_GARIS, y, GRAPHICS_NORMAL, true);
+  }
+}
+
+void kirimHalaman(const String& pesan) {
+  String html;
+  html.reserve(4200);
+  html += "<!DOCTYPE html><html lang=\"id\"><head>";
+  html += "<meta charset=\"utf-8\">";
+  html += "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">";
+  html += "<title>Running Text 2 Tingkat</title>";
+  html += "<style>";
+  html += "body{font-family:sans-serif;margin:0;padding:20px;background:#111;color:#eee}";
+  html += ".kotak{max-width:480px;margin:0 auto}";
+  html += "h2{margin:0 0 4px}";
+  html += "p.kecil{color:#aaa;font-size:14px;margin:0 0 20px}";
+  html += "label{display:block;margin:18px 0 6px;font-weight:bold}";
+  html += "input[type=text],input[type=date],input[type=time],input[type=number],select{width:100%;box-sizing:border-box;padding:12px;font-size:18px;";
+  html += "border:1px solid #444;border-radius:8px;background:#222;color:#fff}";
+  html += "input[type=range]{width:100%}";
+  html += ".ujung{display:flex;justify-content:space-between;color:#aaa;font-size:13px}";
+  html += "button{width:100%;margin-top:24px;padding:14px;font-size:17px;font-weight:bold;";
+  html += "border:0;border-radius:8px;background:#e33;color:#fff}";
+  html += ".opsional{margin-top:26px;padding:14px;border:1px dashed #555;border-radius:8px}";
+  html += ".opsional h3{margin:0 0 4px}";
+  html += ".centang{display:flex;gap:10px;align-items:flex-start;font-weight:normal}";
+  html += ".centang input{width:22px;height:22px;margin-top:2px}";
+  html += ".pesan{background:#173d1d;border:1px solid #2e7d32;padding:12px;";
+  html += "border-radius:8px;margin-top:18px}";
+  html += "</style></head><body><div class=\"kotak\">";
+  html += "<h2>Running Text 2 Tingkat</h2>";
+  html += "<p class=\"kecil\">Huruf besar-kecil tampil persis seperti yang diketik.</p>";
+
+  if (pesan.length() > 0) {
+    html += "<div class=\"pesan\">" + escapeHtml(pesan) + "</div>";
+  }
+
+  html += "<form action=\"/simpan\" method=\"post\">";
+  html += "<label for=\"teks1\">Teks tingkat 1 (kecil, 5 LED)</label>";
+  html += "<input type=\"text\" id=\"teks1\" name=\"teks1\" maxlength=\"100\" value=\"";
+  html += escapeHtml(baris1.teks);
+  html += "\">";
+  html += "<label for=\"teks2\">Teks tingkat 2 (besar, 8 LED)</label>";
+  html += "<input type=\"text\" id=\"teks2\" name=\"teks2\" maxlength=\"100\" value=\"";
+  html += escapeHtml(baris2.teks);
+  html += "\">";
+  html += "<label for=\"level\">Kecepatan scroll: ";
+  html += "<span id=\"nilaiLevel\">" + String(levelKecepatan) + "</span>/10</label>";
+  html += "<input type=\"range\" id=\"level\" name=\"level\" min=\"1\" max=\"10\" step=\"1\" value=\"";
+  html += String(levelKecepatan);
+  html += "\" oninput=\"document.getElementById('nilaiLevel').textContent=this.value\">";
+  html += "<div class=\"ujung\"><span>Lambat</span><span>Cepat</span></div>";
+  html += "<div class=\"opsional\">";
+  html += "<h3>Opsional: Jam &amp; Tanggal RTC</h3>";
+  html += "<p class=\"kecil\">Terisi otomatis dari perangkat ini. RTC punya baterai ";
+  html += "sendiri, jadi kolom ini hanya dikirim bila dicentang.</p>";
+  html += "<label for=\"tanggalRtc\">Tanggal</label>";
+  html += "<input type=\"date\" id=\"tanggalRtc\" name=\"tanggalRtc\">";
+  html += "<label for=\"jamRtc\">Jam</label>";
+  html += "<input type=\"time\" id=\"jamRtc\" name=\"jamRtc\" step=\"1\">";
+  html += "<label class=\"centang\"><input type=\"checkbox\" name=\"kirimJam\" value=\"1\">";
+  html += "<span>Kirim jam &amp; tanggal ini ke RTC saat Simpan ditekan</span></label>";
+  html += "<label for=\"latitude\">Latitude</label>";
+  html += "<input type=\"number\" id=\"latitude\" name=\"latitude\" step=\"any\" ";
+  html += "min=\"-90\" max=\"90\" placeholder=\"contoh -1.850000\" value=\"";
+  if (koordinatAda) html += String(latitudeTersimpan, 6);
+  html += "\">";
+  html += "<label for=\"longitude\">Longitude</label>";
+  html += "<input type=\"number\" id=\"longitude\" name=\"longitude\" step=\"any\" ";
+  html += "min=\"-180\" max=\"180\" placeholder=\"contoh 109.970000\" value=\"";
+  if (koordinatAda) html += String(longitudeTersimpan, 6);
+  html += "\">";
+  html += "<p class=\"kecil\">Latitude/longitude tersimpan permanen di EEPROM ";
+  html += "modul RTC. Kosongkan keduanya bila tidak ingin mengubah.</p>";
+  html += "</div>";
+  html += "<button type=\"submit\">Simpan &amp; Tampilkan</button>";
+  html += "</form>";
+  html += "<script>(function(){var d=new Date();";
+  html += "function p(n){return (n<10?'0':'')+n;}";
+  html += "document.getElementById('tanggalRtc').value=";
+  html += "d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());";
+  html += "document.getElementById('jamRtc').value=";
+  html += "p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());";
+  html += "})();</script>";
+  html += "<p class=\"kecil\" style=\"margin-top:20px\">";
+  html += "Teks yang lebih lebar dari panel berjalan ke kiri, yang muat diam di tengah. ";
+  html += "Satu tingkat boleh dikosongkan. Teks dan kecepatan terakhir tersimpan ";
+  html += "dan tetap dipakai setelah ESP32 mati-nyala.</p>";
+  html += "</div></body></html>";
+
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+bool tulisRTC(int jam, int menit, int detik,
+              int tanggal, int bulan, int tahun) {
+  // Hari dalam seminggu (Sakamoto): 0=Minggu, RTC memakai 1=Minggu.
+  static const int geserBulan[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  int y = tahun - (bulan < 3 ? 1 : 0);
+  int hariMinggu = (y + y / 4 - y / 100 + y / 400 +
+                    geserBulan[bulan - 1] + tanggal) % 7 + 1;
+  Wire.beginTransmission(ALAMAT_RTC);
+  Wire.write(0x00);
+  Wire.write(intKeBcd(detik));
+  Wire.write(intKeBcd(menit));
+  Wire.write(intKeBcd(jam));
+  Wire.write(intKeBcd(hariMinggu));
+  Wire.write(intKeBcd(tanggal));
+  Wire.write(intKeBcd(bulan));
+  Wire.write(intKeBcd(tahun % 100));
+  return Wire.endTransmission() == 0;
+}
+
+void tanganiSimpan() {
+  String teks1Baru = bersihkanTeks(server.arg("teks1"));
+  String teks2Baru = bersihkanTeks(server.arg("teks2"));
+  int levelBaru = constrain(server.arg("level").toInt(), 1, 10);
+
+  if (teks1Baru.length() == 0 && teks2Baru.length() == 0) {
+    kirimHalaman("Kedua tingkat kosong. Isi minimal satu tingkat, teks lama tetap ditampilkan.");
+    return;
+  }
+
+  baris1.teks = teks1Baru;
+  baris2.teks = teks2Baru;
+  levelKecepatan = levelBaru;
+
+  // Opsional: kirim jam & tanggal ke RTC hanya bila dicentang.
+  String pesanJam = "";
+  if (server.arg("kirimJam") == "1") {
+    String tgl = server.arg("tanggalRtc");  // YYYY-MM-DD
+    String jam = server.arg("jamRtc");      // HH:MM atau HH:MM:SS
+    int tahun = tgl.substring(0, 4).toInt();
+    int bulan = tgl.substring(5, 7).toInt();
+    int tanggal = tgl.substring(8, 10).toInt();
+    int jamBaru = jam.substring(0, 2).toInt();
+    int menitBaru = jam.substring(3, 5).toInt();
+    int detikBaru = jam.length() >= 8 ? jam.substring(6, 8).toInt() : 0;
+    bool valid = tgl.length() == 10 && jam.length() >= 5 &&
+                 tahun >= 2000 && tahun <= 2099 &&
+                 bulan >= 1 && bulan <= 12 &&
+                 tanggal >= 1 && tanggal <= 31 &&
+                 jamBaru >= 0 && jamBaru < 24 &&
+                 menitBaru >= 0 && menitBaru < 60 &&
+                 detikBaru >= 0 && detikBaru < 60;
+    if (valid && tulisRTC(jamBaru, menitBaru, detikBaru,
+                          tanggal, bulan, tahun) && bacaRTC()) {
+      detikTampilTerakhir = -1;
+      modeJamTerakhir = -1;
+      pesanJam = " Jam dan tanggal RTC juga sudah diperbarui.";
+    } else {
+      pesanJam = " Tetapi jam/tanggal RTC gagal dikirim, cek kolomnya dan wiring RTC.";
+    }
+  }
+
+  // Latitude/longitude: simpan ke EEPROM bila kedua kolom terisi
+  // dan berubah dari yang tersimpan.
+  String latTeks = server.arg("latitude");
+  String lonTeks = server.arg("longitude");
+  latTeks.trim();
+  lonTeks.trim();
+  if (latTeks.length() > 0 && lonTeks.length() > 0) {
+    double latBaru = latTeks.toDouble();
+    double lonBaru = lonTeks.toDouble();
+    bool berubah = !koordinatAda ||
+                   fabs(latBaru - latitudeTersimpan) > 0.0000001 ||
+                   fabs(lonBaru - longitudeTersimpan) > 0.0000001;
+    if (latBaru < -90 || latBaru > 90 || lonBaru < -180 || lonBaru > 180) {
+      pesanJam += " Latitude/longitude di luar jangkauan, tidak disimpan.";
+    } else if (berubah) {
+      if (tulisKoordinatEEPROM(latBaru, lonBaru)) {
+        pesanJam += " Latitude/longitude tersimpan di EEPROM RTC.";
+      } else {
+        pesanJam += " Latitude/longitude gagal disimpan ke EEPROM RTC.";
+      }
+    }
+  } else if (latTeks.length() > 0 || lonTeks.length() > 0) {
+    pesanJam += " Latitude dan longitude harus diisi dua-duanya.";
+  }
+
+  siapkanBaris(baris1, FONT5, JUMLAH_FONT5);
+  siapkanBaris(baris2, FONT8, JUMLAH_FONT8);
+  gambarFrame();
+  langkahTerakhir = millis();
+
+  Serial.print("Tingkat 1: ");
+  Serial.println(baris1.teks);
+  Serial.print("Tingkat 2: ");
+  Serial.println(baris2.teks);
+  Serial.print("Level kecepatan: ");
+  Serial.println(levelKecepatan);
+
+  // Balas halaman dulu, baru simpan ke memori. Menulis Preferences
+  // (flash) sambil timer scan panel jalan bisa membuat ESP32 crash
+  // dan reboot, karena fungsi scan di interrupt membaca flash yang
+  // sedang dimatikan cache-nya saat penulisan. Jadi timer scan
+  // dihentikan sebentar selama penyimpanan, panel dikosongkan
+  // sesaat (OE HIGH), lalu timer dinyalakan lagi.
+  kirimHalaman("Tersimpan. Panel sekarang menampilkan teks dan kecepatan baru." + pesanJam);
+  delay(100);  // beri waktu balasan terkirim ke HP
+
+  digitalWrite(PIN_DMD_nOE, HIGH);
+  timerAlarmDisable(timer);
+  prefs.putString("teks1", baris1.teks);
+  prefs.putString("teks2", baris2.teks);
+  prefs.putInt("level", levelKecepatan);
+  timerAlarmEnable(timer);
+  gambarFrame();
+  langkahTerakhir = millis();
+}
+
+void tanganiAturJam() {
+  long long epoch = server.arg("epoch").toInt();
+  if (epoch < 1700000000LL) {
+    kirimHalaman("Waktu dari HP tidak terbaca. Coba lagi.");
+    return;
+  }
+  long long hari = epoch / 86400;
+  long long sisa = epoch % 86400;
+  int jam = sisa / 3600;
+  int menit = (sisa % 3600) / 60;
+  int detik = sisa % 60;
+  // Hari sejak 1970-01-01 -> tanggal (algoritma civil-from-days).
+  long long z = hari + 719468;
+  long long era = (z >= 0 ? z : z - 146096) / 146097;
+  unsigned long long doe = z - era * 146097;
+  unsigned long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  long long tahun = (long long)yoe + era * 400;
+  unsigned long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned long long mp = (5 * doy + 2) / 153;
+  int tanggal = (int)(doy - (153 * mp + 2) / 5 + 1);
+  int bulan = (int)(mp < 10 ? mp + 3 : mp - 9);
+  tahun += (bulan <= 2);
+  int hariMinggu = (int)((hari + 4) % 7) + 1;  // 1=Minggu
+
+  Wire.beginTransmission(ALAMAT_RTC);
+  Wire.write(0x00);
+  Wire.write(intKeBcd(detik));
+  Wire.write(intKeBcd(menit));
+  Wire.write(intKeBcd(jam));
+  Wire.write(intKeBcd(hariMinggu));
+  Wire.write(intKeBcd(tanggal));
+  Wire.write(intKeBcd(bulan));
+  Wire.write(intKeBcd((int)(tahun % 100)));
+  uint8_t hasil = Wire.endTransmission();
+
+  if (hasil == 0 && bacaRTC()) {
+    gambarFrame();
+    kirimHalaman("Jam dan tanggal RTC sudah disamakan dengan HP.");
+  } else {
+    kirimHalaman("RTC tidak terbaca. Cek wiring SDA D32, SCL D33, VCC 3V3, GND.");
+  }
+}
+
+void tanganiTidakDitemukan() {
+  server.sendHeader("Location", "http://192.168.4.1/", true);
+  server.send(302, "text/plain", "");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);  // Tunggu stabilitas serial
+
+  Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL);
+  Wire.setClock(100000);
+  if (bacaRTC()) {
+    Serial.printf("RTC terbaca: %02d:%02d:%02d tanggal %02d/%02d/%04d\n",
+                  jamRTC, menitRTC, detikRTC, tanggalRTC, bulanRTC, tahunRTC);
+  } else {
+    Serial.println("RTC TIDAK terbaca. Cek wiring SDA D32, SCL D33, VCC 3V3, GND.");
+  }
+  if (bacaKoordinatEEPROM()) {
+    Serial.printf("Koordinat EEPROM: %.6f, %.6f\n",
+                  latitudeTersimpan, longitudeTersimpan);
+  } else {
+    Serial.println("Koordinat EEPROM masih kosong.");
+  }
+
+  prefs.begin("runningtext2", false);
+  baris1.teks = bersihkanTeks(prefs.getString("teks1", TEKS1_AWAL));
+  baris2.teks = bersihkanTeks(prefs.getString("teks2", TEKS2_AWAL));
+  levelKecepatan = constrain(prefs.getInt("level", 5), 1, 10);
+
+  // ESP32 menjadi WiFi sendiri (Access Point).
+  WiFi.mode(WIFI_AP);
+  IPAddress ipAP(192, 168, 4, 1);
+  WiFi.softAPConfig(ipAP, ipAP, IPAddress(255, 255, 255, 0));
+  WiFi.setSleep(false);  // WiFi jangan tidur, supaya HP tidak putus
+  // Kanal 6, tidak disembunyikan, maksimum 4 perangkat terhubung.
+  bool apBerhasil = WiFi.softAP(AP_SSID, AP_PASSWORD, 6, 0, 4);
+  // Daya pancar diturunkan sedikit supaya lonjakan arus WiFi tidak
+  // membuat tegangan ESP32 drop dan reboot (jarak HP dekat panel).
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  Serial.print("Access Point ");
+  Serial.println(apBerhasil ? "berhasil dibuat" : "GAGAL dibuat");
+  Serial.print("SSID: ");
+  Serial.println(AP_SSID);
+  Serial.print("Buka di browser: http://");
+  Serial.println(WiFi.softAPIP());
+
+  dnsServer.start(53, "*", ipAP);
+
+  server.on("/", HTTP_GET, []() { kirimHalaman(""); });
+  server.on("/simpan", HTTP_POST, tanganiSimpan);
+  server.on("/aturjam", HTTP_POST, tanganiAturJam);
+  server.onNotFound(tanganiTidakDitemukan);
+  server.begin();
+
+  // Timer scan display: persis sama dengan kode yang sudah berhasil,
+  // termasuk angka alarm 100.
+  uint8_t cpuClock = ESP.getCpuFreqMHz();
+  timer = timerBegin(0, cpuClock, true);
+  timerAttachInterrupt(timer, &triggerScan, true);
+  timerAlarmWrite(timer, 100, true);
+  timerAlarmEnable(timer);
+
+  siapkanBaris(baris1, FONT5, JUMLAH_FONT5);
+  siapkanBaris(baris2, FONT8, JUMLAH_FONT8);
+  gambarFrame();
+  langkahTerakhir = millis();
+  Serial.println("Running text + jam RTC siap.");
+  Serial.printf("Alasan reset terakhir: %d\n", (int)esp_reset_reason());
+}
+
+void loop() {
+  dnsServer.processNextRequest();
+  server.handleClient();
+
+  // Diagnostik tiap 10 detik di Serial Monitor: bila angka uptime
+  // kembali kecil, ESP32 reboot; bila uptime terus naik tetapi HP
+  // putus, yang melepas koneksi adalah HP-nya.
+  static unsigned long logTerakhir = 0;
+  if (millis() - logTerakhir >= 10000) {
+    logTerakhir = millis();
+    Serial.printf("Uptime %lu detik, perangkat terhubung %d, heap bebas %u\n",
+                  millis() / 1000, WiFi.softAPgetStationNum(),
+                  (unsigned)ESP.getFreeHeap());
+  }
+
+  // Perbarui jam tiap detik dan saat berganti mode analog/digital.
+  unsigned long sekarangMs = millis();
+  if (sekarangMs - bacaRtcTerakhir >= 200) {
+    bacaRtcTerakhir = sekarangMs;
+    bacaRTC();
+    int mode = modeJamSekarang();
+    if (detikRTC != detikTampilTerakhir || mode != modeJamTerakhir) {
+      detikTampilTerakhir = detikRTC;
+      modeJamTerakhir = mode;
+      gambarFrame();
+    }
+  }
+
+  if (baris1.jalan || baris2.jalan) {
+    unsigned long sekarang = millis();
+    if (sekarang - langkahTerakhir >= (unsigned long)delayDariLevel(levelKecepatan)) {
+      langkahTerakhir = sekarang;
+      if (baris1.jalan) {
+        baris1.offsetX--;
+        if (baris1.offsetX < -baris1.lebar) baris1.offsetX = LEBAR_TEKS;
+      }
+      if (baris2.jalan) {
+        baris2.offsetX--;
+        if (baris2.offsetX < -baris2.lebar) baris2.offsetX = LEBAR_TEKS;
+      }
+      gambarFrame();
+    }
+  }
+
+  delay(1);
+}
